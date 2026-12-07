@@ -20,6 +20,8 @@ ROUTE_CATALOG = [
     {"method": "POST", "path": "/api/v1/generations/rollback", "description": "Rollback to an earlier clean dock generation"},
     {"method": "GET", "path": "/api/v1/audit/ledger", "description": "Inspect hash-chained audit ledger summary"},
     {"method": "POST", "path": "/api/v1/eval/run", "description": "Run offline MRR/NDCG@K/Recall@K evaluation"},
+    {"method": "POST", "path": "/api/v1/release/replay", "description": "Replay the same repair orders on incumbent and candidate index without publishing"},
+    {"method": "POST", "path": "/api/v1/release/publish-gated", "description": "Switch generation only when the dual-arm replay gate passes; write release receipt"},
     {"method": "POST", "path": "/api/v1/pipeline/demo", "description": "Run full sample dataset pipeline"},
 ]
 
@@ -156,6 +158,30 @@ class DrydockRequestHandler(BaseHTTPRequestHandler):
                     suite_name=str(body.get("eval_suite", "api-eval")),
                 )
                 self._send_json(HTTPStatus.OK, result)
+                return
+
+            if path in ("/api/v1/release/replay", "/api/v1/release/publish-gated"):
+                if body.get("bootstrap_samples", False):
+                    disp.load_replay_baseline_samples()
+                overrides = body.get("candidate_policy_overrides", {})
+                candidate_policy = dict(disp.policy)
+                candidate_policy.update(dict(overrides))
+                gate_kwargs = dict(
+                    work_orders=body.get("work_orders", []),
+                    candidate_policy=candidate_policy,
+                    candidate_generation_id=str(body.get("candidate_generation_id", "gen-candidate")),
+                    replay_batch_id=str(body.get("replay_batch_id", "api-replay")),
+                    k=int(body.get("k", disp.policy.get("eval_top_k", 5))),
+                    candidate_extra_deltas=body.get("candidate_extra_deltas", []),
+                    candidate_alias_links=body.get("candidate_alias_links", []),
+                    candidate_typhoon_notices=body.get("candidate_typhoon_notices", []),
+                )
+                if path == "/api/v1/release/replay":
+                    self._send_json(HTTPStatus.OK, disp.run_release_replay(**gate_kwargs))
+                    return
+                gated = disp.publish_with_replay_gate(**gate_kwargs)
+                status = HTTPStatus.OK if gated["receipt"]["ok"] else HTTPStatus.CONFLICT
+                self._send_json(status, gated)
                 return
 
             if path == "/api/v1/pipeline/demo":

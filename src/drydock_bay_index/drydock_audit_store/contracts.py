@@ -6,7 +6,7 @@ import json
 from typing import Any
 
 REASON_LEDGER_DEGRADED = "LEDGER_WRITE_DEGRADED"
-VALID_AUDIT_ACTIONS = frozenset({"PUBLISH", "REVOKE", "ROLLBACK", "CONFIG_INVALIDATE"})
+VALID_AUDIT_ACTIONS = frozenset({"PUBLISH", "REVOKE", "ROLLBACK", "CONFIG_INVALIDATE", "REPLAY_GATE"})
 
 
 @dataclass(frozen=True)

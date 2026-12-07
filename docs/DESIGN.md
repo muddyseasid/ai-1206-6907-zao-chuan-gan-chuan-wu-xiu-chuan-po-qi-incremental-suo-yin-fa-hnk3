@@ -16,6 +16,7 @@
 | `dock_gen_controller` | 船坞世代指针切换/回滚、SQLite WAL 乐观锁控制与 `config_hash` 级联失效 | `CLI publish` / `POST /api/v1/generations/switch` | `src/drydock_bay_index/dock_gen_controller/service.py` | `tests/test_dock_gen_controller.py` |
 | `drydock_audit_store` | 发布/撤单/回滚审计凭证哈希链与 `os.replace` 原子 JSON 账本落盘 | `GET /api/v1/audit/ledger` | `src/drydock_bay_index/drydock_audit_store/service.py` | `tests/test_drydock_audit_store.py` |
 | `dock_eval_harness` | 离线 MRR / NDCG@K / Recall@K 评测与空池/零相关查询安全防护 | `CLI eval` / `POST /api/v1/eval/run` | `src/drydock_bay_index/dock_eval_harness/service.py` | `tests/test_dock_eval_harness.py` |
+| `release_replay_gate` | 发布前同批修船问单在用版/待发版隔离回放、逐问胜负判定、指纹绑定与换版门禁发布回执 | `CLI replay` / `CLI release-gate` / `POST /api/v1/release/replay` / `POST /api/v1/release/publish-gated` | `src/drydock_bay_index/release_replay_gate/service.py` | `tests/test_release_replay_gate.py` |
 
 ## 3. 关键边界条件与防错设计
 | 边界场景 | 潜在风险 | 本项目设计策略 | 代码实现 | 验证测试 |
@@ -26,6 +27,8 @@
 | 极端打分 Logit 上溢与动态拼批不一致 | 大值 `exp(500)` 溢出 `NaN`，且拼批补齐改变均值/方差导致单条与批量得分漂移 | 平移 `LogSumExp`/`Softmax` 减去行极大值，精排逐船掩码隔离跨样本统计 | `src/drydock_bay_index/dock_yield_ranker/service.py` | `tests/test_dock_yield_ranker.py::TestDockYieldRanker::test_extreme_logits_shifted_softmax_no_nan` |
 | 陈旧世代指针并发覆盖与配置变更陈旧缓存 | 旧调度请求覆盖已发布世代，或参数变化后仍读取旧倒排/召回/审计缓存 | SQLite WAL `BEGIN IMMEDIATE` 校验 `expected_version`，配置变更计算 `config_hash` 广播失效 | `src/drydock_bay_index/dock_gen_controller/service.py` | `tests/test_dock_gen_controller.py::TestDockGenController::test_stale_generation_rejected_under_optimistic_lock` |
 | 离线评测遇到空候选池或零相关文档集 | 计算 `1 / len(relevant)` 或 `DCG / IDCG` 抛出 `ZeroDivisionError` | 显式区分 `EMPTY_POOL` 与 `NO_RELEVANT` 诊断状态码并安全返回 `0.0` | `src/drydock_bay_index/dock_eval_harness/service.py` | `tests/test_dock_eval_harness.py::TestDockEvalHarness::test_empty_pool_and_zero_relevant_safe_return` |
+| 两版回放缺少核签标注或新旧空榜口径不一 | 无标注问单污染胜负，或两版皆空被误算退化，导致换版依据失真 | 缺标注问单判 `EXCLUDED_NO_LABELS` 不计胜负；两版皆空判 `EXCLUDED_BOTH_EMPTY`；仅旧版有核签泊位而新版空榜强制 `EMPTY_POOL_REGRESSION` | `src/drydock_bay_index/release_replay_gate/service.py` | `tests/test_release_replay_gate.py::TestReleaseReplayGateVerdicts` |
+| 待发索引在回放后更新仍套用旧回放换版 | `config_hash` 旋转后旧回放结论与实际启用版本不一致，错误换版 | 回放指纹绑定世代号/配置指纹/版本号/问单内容；待发索引落地使旧指纹立即失效，必须重放并以新鲜结论驱动发布回执 | `src/drydock_bay_index/release_replay_gate/service.py` | `tests/test_release_replay_gate.py::TestReleaseReplayGateDecision::test_stale_replay_rejected_after_candidate_config_changes` |
 
 ## 4. 核心一致性与工程不变式
 - **版本单调与级联失效一致性**：船坞世代号与乐观锁 `version` 在 SQLite `BEGIN IMMEDIATE` 事务中严格单调递增；任意策略或分段阈值更新都会重新计算 SHA-256 `config_hash`，并立即使 `keel_block_inv_idx`、`berth_slot_retriever` 与 `drydock_audit_store` 中的陈旧缓存失效。

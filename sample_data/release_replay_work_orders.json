@@ -1,0 +1,155 @@
+{
+  "replay_batch_id": "replay-w50-gate-0001",
+  "k": 6,
+  "candidate_generation_id": "gen-20261207-0003",
+  "candidate_policy_overrides": {
+    "rrf_k": 45.0
+  },
+  "candidate_extra_deltas": [
+    {
+      "delta_id": "DLT-CAND-R1",
+      "event_seq": 200,
+      "op": "UPSERT",
+      "bay_id": "DOCK-3B",
+      "slot_id": "SLOT-3B-W50",
+      "vessel_alias": "IMO-9822001",
+      "vessel_length_m": 205.0,
+      "vessel_beam_m": 32.0,
+      "draft_m": 7.8,
+      "keel_load_tpm": 105.0,
+      "required_crane_t": 110.0,
+      "required_shore_kv": 3.3,
+      "coating_humidity_limit": 80.0,
+      "tugs_needed": 2,
+      "start_ts": 1765260000,
+      "end_ts": 1765604800,
+      "work_tags": ["hull_blasting"],
+      "exposure_pos": 1,
+      "propensity": 0.95
+    },
+    {
+      "delta_id": "DLT-CAND-S9",
+      "event_seq": 900,
+      "op": "UPSERT",
+      "bay_id": "DOCK-2A",
+      "slot_id": "SLOT-2A-W50X",
+      "vessel_alias": "IMO-9900009",
+      "vessel_length_m": 250.0,
+      "vessel_beam_m": 40.0,
+      "draft_m": 11.0,
+      "keel_load_tpm": 150.0,
+      "required_crane_t": 200.0,
+      "required_shore_kv": 6.6,
+      "coating_humidity_limit": 72.0,
+      "tugs_needed": 3,
+      "start_ts": 1765260000,
+      "end_ts": 1765400000,
+      "work_tags": ["hull_blasting", "keel_plate"],
+      "exposure_pos": 1,
+      "propensity": 0.99
+    }
+  ],
+  "candidate_typhoon_notices": [
+    {
+      "notice_id": "REV-CAND-BLOCK",
+      "reason": "gate_overhaul",
+      "typhoon_name": "",
+      "bay_id": "DOCK-2A",
+      "slot_id": "",
+      "start_ts": 1765300000,
+      "end_ts": 1765604800,
+      "severity": "RED"
+    }
+  ],
+  "work_orders": [
+    {
+      "query_id": "Q-REG-RECALL",
+      "batch_kind": "regular",
+      "has_signed_labels": true,
+      "relevance": {
+        "SLOT-3B-W50": 3,
+        "SLOT-2A-W49": 2,
+        "SLOT-3A-W49": 1
+      },
+      "vessel_query": {
+        "vessel_length_m": 200.0,
+        "vessel_beam_m": 30.0,
+        "draft_m": 8.0,
+        "keel_load_tpm": 100.0,
+        "required_crane_t": 100.0,
+        "required_shore_kv": 3.3,
+        "coating_humidity_limit": 80.0,
+        "tugs_needed": 2,
+        "desired_start_ts": 1765260000,
+        "desired_end_ts": 1765600000,
+        "work_tags": [],
+        "top_k": 10
+      }
+    },
+    {
+      "query_id": "Q-REG-UNLABELED",
+      "batch_kind": "regular",
+      "has_signed_labels": false,
+      "relevance": {},
+      "vessel_query": {
+        "vessel_length_m": 200.0,
+        "vessel_beam_m": 30.0,
+        "draft_m": 8.0,
+        "keel_load_tpm": 100.0,
+        "required_crane_t": 100.0,
+        "required_shore_kv": 3.3,
+        "coating_humidity_limit": 80.0,
+        "tugs_needed": 2,
+        "desired_start_ts": 1765260000,
+        "desired_end_ts": 1765600000,
+        "work_tags": [],
+        "top_k": 10
+      }
+    },
+    {
+      "query_id": "Q-SPECIAL-ORDER",
+      "batch_kind": "special",
+      "has_signed_labels": true,
+      "relevance": {
+        "SLOT-3A-W49": 3,
+        "SLOT-2A-W49": 2
+      },
+      "vessel_query": {
+        "vessel_length_m": 250.0,
+        "vessel_beam_m": 40.0,
+        "draft_m": 11.0,
+        "keel_load_tpm": 150.0,
+        "required_crane_t": 200.0,
+        "required_shore_kv": 6.6,
+        "coating_humidity_limit": 72.0,
+        "tugs_needed": 3,
+        "desired_start_ts": 1765260000,
+        "desired_end_ts": 1765400000,
+        "work_tags": ["hull_blasting", "keel_plate"],
+        "top_k": 6
+      }
+    },
+    {
+      "query_id": "Q-SPECIAL-EMPTY",
+      "batch_kind": "special",
+      "has_signed_labels": true,
+      "relevance": {
+        "SLOT-2A-W49": 3
+      },
+      "vessel_query": {
+        "vessel_length_m": 330.0,
+        "vessel_beam_m": 52.0,
+        "draft_m": 15.0,
+        "keel_load_tpm": 210.0,
+        "required_crane_t": 420.0,
+        "required_shore_kv": 10.0,
+        "coating_humidity_limit": 70.0,
+        "tugs_needed": 5,
+        "desired_start_ts": 1765300000,
+        "desired_end_ts": 1765500000,
+        "work_tags": ["scrubber_retrofit", "keel_plate"],
+        "top_k": 6
+      }
+    }
+  ]
+}

@@ -18,6 +18,18 @@ from drydock_bay_index.dock_yield_ranker import (
 )
 from drydock_bay_index.drydock_audit_store import DrydockAuditStore
 from drydock_bay_index.keel_block_inv_idx import BaySpec, KeelBlockInvertedIndex
+from drydock_bay_index.release_replay_gate import (
+    ARM_CANDIDATE,
+    ARM_INCUMBENT,
+    DECISION_PROMOTE_CANDIDATE,
+    GATE_STALE_REPLAY,
+    RECEIPT_PUBLISHED,
+    RECEIPT_REJECTED_LOCK,
+    RECEIPT_REJECTED_STALE,
+    ReleaseReplayGate,
+    ReplayReleaseReceipt,
+    ReplayWorkOrder,
+)
 from drydock_bay_index.typhoon_delay_revoker import TyphoonDelayRevoker
 
 from .sqlite_store import SQLiteGenerationStore
@@ -95,6 +107,10 @@ class DrydockDispatcher:
             seed_bays=self.seed.get("bays", []),
         )
         self.evaluator = DockEvalHarness(default_k=int(self.policy.get("eval_top_k", 5)))
+        self.replay_gate = ReleaseReplayGate(default_k=int(self.policy.get("eval_top_k", 5)))
+        # 最近一次喂入的原始输入，供回放臂按同一批数据确定性重建在用版/待发版
+        self._last_delta_doc: dict[str, Any] = {"deltas": [], "alias_links": []}
+        self._last_typhoon_doc: dict[str, Any] = {"notices": []}
 
     def close(self) -> None:
         self.store.close()
@@ -105,6 +121,7 @@ class DrydockDispatcher:
         alias_links: Sequence[Sequence[str]] = (),
         stream_batch_id: str = "stream-batch",
     ) -> dict[str, Any]:
+        self._last_delta_doc = {"deltas": list(raw_deltas), "alias_links": list(alias_links)}
         report = self.ingestor.ingest_batch(
             raw_deltas=raw_deltas,
             alias_links=alias_links,
@@ -225,11 +242,425 @@ class DrydockDispatcher:
         report = self.evaluator.evaluate_suite(queries, k=k, eval_suite=suite_name)
         return report.to_dict()
 
+    # ------------------------------------------------------------------ #
+    # 发布前两版同单回放门禁
+    # ------------------------------------------------------------------ #
+    def _normalize_work_orders(self, work_orders: Sequence[dict[str, Any] | ReplayWorkOrder]) -> list[ReplayWorkOrder]:
+        normalized: list[ReplayWorkOrder] = []
+        for idx, item in enumerate(work_orders, 1):
+            normalized.append(item if isinstance(item, ReplayWorkOrder) else ReplayWorkOrder.from_dict(item, idx))
+        return normalized
+
+    def load_replay_baseline_samples(self) -> dict[str, Any]:
+        """加载 sample_data 增量流与台风通知作为回放基线（只缓存原始输入，不发布世代）。"""
+        delta_doc = json.loads((self.root / "sample_data" / "berth_delta_stream.json").read_text(encoding="utf-8"))
+        typhoon_doc = json.loads((self.root / "sample_data" / "typhoon_gate_notices.json").read_text(encoding="utf-8"))
+        self._last_delta_doc = delta_doc
+        self._last_typhoon_doc = typhoon_doc
+        return {
+            "stream_batch_id": delta_doc.get("stream_batch_id"),
+            "delta_count": len(delta_doc.get("deltas", [])),
+            "revocation_batch_id": typhoon_doc.get("revocation_batch_id"),
+            "notice_count": len(typhoon_doc.get("notices", [])),
+        }
+
+    def build_replay_arms(
+        self,
+        candidate_policy: Mapping[str, Any],
+        candidate_generation_id: str,
+        replay_delta_doc: Mapping[str, Any] | None = None,
+        replay_typhoon_doc: Mapping[str, Any] | None = None,
+        candidate_extra_deltas: Sequence[dict[str, Any]] = (),
+        candidate_alias_links: Sequence[Sequence[str]] = (),
+        candidate_typhoon_notices: Sequence[dict[str, Any]] = (),
+        segment_id: str = "seg-replay",
+    ) -> dict[str, Any]:
+        """用同一批修船问单的原始输入，确定性重建在用版与待发版两条隔离回放臂。"""
+        delta_doc = dict(replay_delta_doc or self._last_delta_doc)
+        typhoon_doc = dict(replay_typhoon_doc or self._last_typhoon_doc)
+        raw_deltas = list(delta_doc.get("deltas", []))
+        alias_links = list(delta_doc.get("alias_links", []))
+        typhoon_notices = list(typhoon_doc.get("notices", []))
+
+        ptr = self.gen_controller.current_pointer()
+        incumbent_arm = self.replay_gate.build_isolated_arm(
+            arm=ARM_INCUMBENT,
+            generation_id=str(ptr["active_gen_id"]),
+            policy=self.policy,
+            seed_bays=self.seed.get("bays", []),
+            raw_deltas=raw_deltas,
+            alias_links=alias_links,
+            typhoon_notices=typhoon_notices,
+            segment_id=f"{segment_id}-incumbent",
+            version=int(ptr["version"]),
+        )
+
+        candidate_deltas = raw_deltas + list(candidate_extra_deltas)
+        candidate_links = alias_links + list(candidate_alias_links)
+        candidate_notices = typhoon_notices + list(candidate_typhoon_notices)
+        candidate_arm = self.replay_gate.build_isolated_arm(
+            arm=ARM_CANDIDATE,
+            generation_id=candidate_generation_id,
+            policy=dict(candidate_policy),
+            seed_bays=self.seed.get("bays", []),
+            raw_deltas=candidate_deltas,
+            alias_links=candidate_links,
+            typhoon_notices=candidate_notices,
+            segment_id=f"{segment_id}-candidate",
+            version=int(ptr["version"]) + 1,
+        )
+        return {
+            "incumbent_arm": incumbent_arm,
+            "candidate_arm": candidate_arm,
+            "ptr": ptr,
+            "work_inputs": {
+                "delta_doc": delta_doc,
+                "typhoon_doc": typhoon_doc,
+                "candidate_policy": dict(candidate_policy),
+                "candidate_extra_deltas": list(candidate_extra_deltas),
+                "candidate_alias_links": list(candidate_alias_links),
+                "candidate_typhoon_notices": list(candidate_typhoon_notices),
+            },
+        }
+
+    def _execute_release_replay(
+        self,
+        orders: Sequence[ReplayWorkOrder],
+        candidate_policy: Mapping[str, Any],
+        candidate_generation_id: str,
+        replay_batch_id: str,
+        top_k: int,
+        candidate_extra_deltas: Sequence[dict[str, Any]],
+        candidate_alias_links: Sequence[Sequence[str]],
+        candidate_typhoon_notices: Sequence[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """内部回放执行：返回保留对象形态的门禁报告与回放输入（不触碰活系统）。"""
+        arms = self.build_replay_arms(
+            candidate_policy=candidate_policy,
+            candidate_generation_id=candidate_generation_id,
+            candidate_extra_deltas=candidate_extra_deltas,
+            candidate_alias_links=candidate_alias_links,
+            candidate_typhoon_notices=candidate_typhoon_notices,
+        )
+        report = self.replay_gate.run_replay_gate(
+            work_orders=orders,
+            incumbent_arm=arms["incumbent_arm"],
+            candidate_arm=arms["candidate_arm"],
+            replay_batch_id=replay_batch_id,
+            k=top_k,
+        )
+        return {"report": report, "work_inputs": arms["work_inputs"]}
+
+    def run_release_replay(
+        self,
+        work_orders: Sequence[dict[str, Any] | ReplayWorkOrder],
+        candidate_policy: Mapping[str, Any],
+        candidate_generation_id: str,
+        replay_batch_id: str = "replay-batch",
+        k: int | None = None,
+        replay_delta_doc: Mapping[str, Any] | None = None,
+        replay_typhoon_doc: Mapping[str, Any] | None = None,
+        candidate_extra_deltas: Sequence[dict[str, Any]] = (),
+        candidate_alias_links: Sequence[Sequence[str]] = (),
+        candidate_typhoon_notices: Sequence[dict[str, Any]] = (),
+    ) -> dict[str, Any]:
+        """同批修船问单回放在用版与待发版，输出带指纹的换版门禁报告（不触碰活系统）。"""
+        orders = self._normalize_work_orders(work_orders)
+        top_k = int(self.policy.get("eval_top_k", 5)) if k is None else int(k)
+        if replay_delta_doc is not None:
+            self._last_delta_doc = dict(replay_delta_doc)
+        if replay_typhoon_doc is not None:
+            self._last_typhoon_doc = dict(replay_typhoon_doc)
+        executed = self._execute_release_replay(
+            orders=orders,
+            candidate_policy=candidate_policy,
+            candidate_generation_id=candidate_generation_id,
+            replay_batch_id=replay_batch_id,
+            top_k=top_k,
+            candidate_extra_deltas=candidate_extra_deltas,
+            candidate_alias_links=candidate_alias_links,
+            candidate_typhoon_notices=candidate_typhoon_notices,
+        )
+        return {
+            "gate_report": executed["report"].to_dict(),
+            "work_inputs": executed["work_inputs"],
+            "work_orders": [o.to_dict() for o in orders],
+            "top_k": top_k,
+        }
+
+    def stage_candidate_index(
+        self,
+        candidate_policy: Mapping[str, Any],
+        candidate_generation_id: str,
+        candidate_extra_deltas: Sequence[dict[str, Any]] = (),
+        candidate_alias_links: Sequence[Sequence[str]] = (),
+        segment_id: str = "seg-candidate",
+    ) -> dict[str, Any]:
+        """将待发策略与增量数据落到活系统：更新策略指纹、增量清洗并重建合并倒排段。"""
+        merged_policy = dict(self.policy)
+        merged_policy.update(dict(candidate_policy))
+        new_hash, invalidated = self.gen_controller.propagate_config_update(
+            merged_policy,
+            operator="release-replay-gate",
+        )
+        self.policy = merged_policy
+
+        base = self._last_delta_doc
+        raw_deltas = list(base.get("deltas", [])) + list(candidate_extra_deltas)
+        alias_links = list(base.get("alias_links", [])) + list(candidate_alias_links)
+        # 用独立 ingestor 重放全量输入，保证待发索引与回放臂看到的是同一批数据
+        staging_ingestor = DockDeltaIngestor(
+            max_vessel_draft_m=float(merged_policy.get("max_vessel_draft_m", 24.0)),
+            max_keel_load_tpm=float(merged_policy.get("max_keel_load_ton_per_m", 280.0)),
+        )
+        staging_ingestor.ingest_batch(
+            raw_deltas=raw_deltas,
+            alias_links=alias_links,
+            stream_batch_id=f"staging-{candidate_generation_id}",
+        )
+        segment = self.index.build_segment(
+            staging_ingestor.active_records(),
+            segment_id=segment_id,
+            generation_id=candidate_generation_id,
+        )
+        merge_report = self.index.merge_segments(generation_id=candidate_generation_id)
+        return {
+            "segment_id": segment.segment_id,
+            "generation_id": candidate_generation_id,
+            "config_hash": new_hash,
+            "live_slots": merge_report.live_slots,
+            "purged_tombstones": merge_report.purged_tombstones,
+            "term_count": merge_report.term_count,
+            "invalidated_modules": invalidated,
+        }
+
+    def publish_with_replay_gate(
+        self,
+        work_orders: Sequence[dict[str, Any] | ReplayWorkOrder],
+        candidate_policy: Mapping[str, Any],
+        candidate_generation_id: str,
+        replay_batch_id: str = "replay-batch",
+        k: int | None = None,
+        candidate_extra_deltas: Sequence[dict[str, Any]] = (),
+        candidate_alias_links: Sequence[Sequence[str]] = (),
+        candidate_typhoon_notices: Sequence[dict[str, Any]] = (),
+        operator: str = "release-replay-gate",
+        reason: str = "release gated by dual-arm replay",
+    ) -> dict[str, Any]:
+        """回放驱动的发布：先同单回放两版，门禁通过才换版；待发索引更新后旧回放一律失效。"""
+        orders = self._normalize_work_orders(work_orders)
+        top_k = int(self.policy.get("eval_top_k", 5)) if k is None else int(k)
+        ptr_before = self.gen_controller.current_pointer()
+
+        executed = self._execute_release_replay(
+            orders=orders,
+            candidate_policy=candidate_policy,
+            candidate_generation_id=candidate_generation_id,
+            replay_batch_id=replay_batch_id,
+            top_k=top_k,
+            candidate_extra_deltas=candidate_extra_deltas,
+            candidate_alias_links=candidate_alias_links,
+            candidate_typhoon_notices=candidate_typhoon_notices,
+        )
+        first_report = executed["report"]
+        work_inputs = executed["work_inputs"]
+
+        # 门禁不通过：保留在用版，记录 REPLAY_GATE 凭证，绝不切换世代、也不落地待发索引
+        if first_report.decision != DECISION_PROMOTE_CANDIDATE:
+            self._record_gate_voucher(
+                activated_gen_id=str(ptr_before["active_gen_id"]),
+                version=int(ptr_before["version"]),
+                config_hash=str(ptr_before["config_hash"]),
+                report=first_report,
+                operator=operator,
+                reason=f"hold incumbent: {first_report.decision_reason}",
+            )
+            receipt = ReplayReleaseReceipt(
+                ok=True,
+                status_code=RECEIPT_PUBLISHED,
+                activated_generation_id=str(ptr_before["active_gen_id"]),
+                activated_version=int(ptr_before["version"]),
+                activated_config_hash=str(ptr_before["config_hash"]),
+                requested_candidate_generation_id=candidate_generation_id,
+                decision=first_report.decision,
+                replay_batch_id=replay_batch_id,
+                replay_fingerprint=first_report.replay_fingerprint,
+                publish_result=None,
+                reason=first_report.decision_reason,
+            )
+            return {"receipt": receipt.to_dict(), "gate_report": first_report.to_dict(), "staging": None}
+
+        # 门禁通过：落地待发索引（旋转 config_hash）。从这一刻起，落地前的回放指纹立即失效。
+        staging = self.stage_candidate_index(
+            candidate_policy=work_inputs["candidate_policy"],
+            candidate_generation_id=candidate_generation_id,
+            candidate_extra_deltas=work_inputs["candidate_extra_deltas"],
+            candidate_alias_links=work_inputs["candidate_alias_links"],
+        )
+        ptr_after_staging = self.gen_controller.current_pointer()
+
+        # 显式校验旧回放已因待发索引更新而失效：config_hash/version 漂移即不允许据此换版
+        fresh, freshness_msg = self.replay_gate.validate_report_freshness(
+            report=first_report,
+            incumbent_config_hash=first_report.incumbent_config_hash,
+            candidate_config_hash=staging["config_hash"],
+            incumbent_generation_id=first_report.incumbent_generation_id,
+            candidate_generation_id=candidate_generation_id,
+            incumbent_version=first_report.incumbent_version,
+            candidate_version=int(ptr_after_staging["version"]) + 1,
+            replay_batch_id=replay_batch_id,
+            work_orders=orders,
+            top_k=top_k,
+        )
+        if fresh:
+            # 不应发生：staging 必然旋转指纹。若仍匹配说明待发索引未真正更新，拒绝换版。
+            return self._build_stale_receipt(
+                report=first_report,
+                candidate_generation_id=candidate_generation_id,
+                ptr=ptr_after_staging,
+                message=f"{GATE_STALE_REPLAY}: candidate index did not rotate config_hash as expected",
+                replay_batch_id=replay_batch_id,
+                operator=operator,
+            ).to_dict()
+
+        # 必须基于落地后的当前状态重新同单回放，得到与实际启用版本一致的新鲜门禁结论
+        replayed = self._execute_release_replay(
+            orders=orders,
+            candidate_policy=work_inputs["candidate_policy"],
+            candidate_generation_id=candidate_generation_id,
+            replay_batch_id=replay_batch_id,
+            top_k=top_k,
+            candidate_extra_deltas=work_inputs["candidate_extra_deltas"],
+            candidate_alias_links=work_inputs["candidate_alias_links"],
+            candidate_typhoon_notices=work_inputs["candidate_typhoon_notices"],
+        )
+        fresh_report = replayed["report"]
+        if fresh_report.decision != DECISION_PROMOTE_CANDIDATE:
+            return self._build_stale_receipt(
+                report=fresh_report,
+                candidate_generation_id=candidate_generation_id,
+                ptr=self.gen_controller.current_pointer(),
+                message=(
+                    f"{GATE_STALE_REPLAY}: post-staging replay no longer promotes candidate "
+                    f"({fresh_report.decision_reason})"
+                ),
+                replay_batch_id=replay_batch_id,
+                operator=operator,
+            ).to_dict()
+
+        publish_out = self.publish_generation(
+            new_gen_id=candidate_generation_id,
+            expected_version=int(self.gen_controller.current_pointer()["version"]),
+            operator=operator,
+            reason=f"{reason}; {fresh_report.decision_reason}",
+            updated_policy=None,
+        )
+        if not publish_out["ok"]:
+            cur_ptr = self.gen_controller.current_pointer()
+            receipt = ReplayReleaseReceipt(
+                ok=False,
+                status_code=RECEIPT_REJECTED_LOCK,
+                activated_generation_id=str(cur_ptr["active_gen_id"]),
+                activated_version=int(cur_ptr["version"]),
+                activated_config_hash=str(cur_ptr["config_hash"]),
+                requested_candidate_generation_id=candidate_generation_id,
+                decision=DECISION_PROMOTE_CANDIDATE,
+                replay_batch_id=replay_batch_id,
+                replay_fingerprint=fresh_report.replay_fingerprint,
+                publish_result=publish_out,
+                reason=publish_out.get("detail", "optimistic lock rejected publish"),
+            )
+            return {"receipt": receipt.to_dict(), "gate_report": fresh_report.to_dict(), "staging": staging}
+
+        activated_ptr = self.gen_controller.current_pointer()
+        self._record_gate_voucher(
+            activated_gen_id=publish_out["generation_id"],
+            version=int(publish_out["version"]),
+            config_hash=publish_out["config_hash"],
+            report=fresh_report,
+            operator=operator,
+            reason=f"promote candidate via replay gate: {fresh_report.decision_reason}",
+        )
+        receipt = ReplayReleaseReceipt(
+            ok=True,
+            status_code=RECEIPT_PUBLISHED,
+            activated_generation_id=publish_out["generation_id"],
+            activated_version=int(publish_out["version"]),
+            activated_config_hash=publish_out["config_hash"],
+            requested_candidate_generation_id=candidate_generation_id,
+            decision=DECISION_PROMOTE_CANDIDATE,
+            replay_batch_id=replay_batch_id,
+            replay_fingerprint=fresh_report.replay_fingerprint,
+            publish_result=publish_out,
+            reason=fresh_report.decision_reason,
+        )
+        return {
+            "receipt": receipt.to_dict(),
+            "gate_report": fresh_report.to_dict(),
+            "stale_pre_staging_report_fingerprint": first_report.replay_fingerprint,
+            "stale_reason": freshness_msg,
+            "staging": staging,
+            "activated_pointer": activated_ptr,
+        }
+
+    def _record_gate_voucher(
+        self,
+        activated_gen_id: str,
+        version: int,
+        config_hash: str,
+        report,
+        operator: str,
+        reason: str,
+    ) -> None:
+        self.audit_store.record_voucher(
+            action="REPLAY_GATE",
+            generation_id=activated_gen_id,
+            version=version,
+            config_hash=config_hash,
+            affected_slots=list(report.blocking_query_ids),
+            operator=operator,
+            reason=reason,
+        )
+        self.audit_store.persist_atomic()
+
+    def _build_stale_receipt(
+        self,
+        report,
+        candidate_generation_id: str,
+        ptr: Mapping[str, Any],
+        message: str,
+        replay_batch_id: str,
+        operator: str,
+    ) -> ReplayReleaseReceipt:
+        self._record_gate_voucher(
+            activated_gen_id=str(ptr["active_gen_id"]),
+            version=int(ptr["version"]),
+            config_hash=str(ptr["config_hash"]),
+            report=report,
+            operator=operator,
+            reason=message,
+        )
+        return ReplayReleaseReceipt(
+            ok=False,
+            status_code=RECEIPT_REJECTED_STALE,
+            activated_generation_id=str(ptr["active_gen_id"]),
+            activated_version=int(ptr["version"]),
+            activated_config_hash=str(ptr["config_hash"]),
+            requested_candidate_generation_id=candidate_generation_id,
+            decision=report.decision,
+            replay_batch_id=replay_batch_id,
+            replay_fingerprint=report.replay_fingerprint,
+            publish_result=None,
+            reason=message,
+        )
+
     def run_demo(self) -> dict[str, Any]:
         """加载本地真实样本，跑通增量清洗、建段、台风撤单、召回精排、世代发布/回滚与评测。"""
         delta_doc = json.loads((self.root / "sample_data" / "berth_delta_stream.json").read_text(encoding="utf-8"))
         typhoon_doc = json.loads((self.root / "sample_data" / "typhoon_gate_notices.json").read_text(encoding="utf-8"))
         eval_doc = json.loads((self.root / "sample_data" / "repair_eval_queries.json").read_text(encoding="utf-8"))
+        self._last_delta_doc = delta_doc
+        self._last_typhoon_doc = typhoon_doc
 
         ingest_out = self.ingest_deltas(
             raw_deltas=delta_doc["deltas"],

@@ -44,3 +44,22 @@
 | `CONFIG_HASH_MISMATCH` | `dock_gen_controller` | 下游缓存指纹与当前生效配置指纹不一致 |
 | `LEDGER_WRITE_DEGRADED` | `drydock_audit_store` | 目标账本路径不可写时的原子落盘失败降级 |
 | `EMPTY_POOL` / `NO_RELEVANT` | `dock_eval_harness` | 离线评测中空候选集或零相关标注集安全标记 |
+
+## 4. 发布前两版同单回放门禁规格
+1. **隔离回放臂与同单原则**：
+   - 在用版（incumbent）与待发版（candidate）必须以同一批原始增量、别名边、台风通知与同一份修船问单，在全新组件实例上确定性重建，回放过程不得读写在用活系统的索引/召回状态。
+   - 每条问单分别在两臂上召回并精排，取精排后的有序泊位序列送入同一评测器计算 MRR/NDCG@K/Recall@K。
+2. **问单计入口径**：
+   - `has_signed_labels=false` 或正相关核签标注为空的问单判 `EXCLUDED_NO_LABELS`，不计入两版胜负，仅保留诊断。
+   - 两臂均返回空榜的问单判 `EXCLUDED_BOTH_EMPTY`，不具可比排序信号，不计入胜负。
+   - 旧版能返回核签泊位而新版空榜（`candidate.pool_size==0 且 incumbent.pool_size>0`）判 `EMPTY_POOL_REGRESSION`，该规则优先于指标比较，强制计退化。
+3. **逐问胜负判定（仅对计入问单）**：按 `(MRR, NDCG@K, Recall@K)` 三元组字典序比较——待发严格更大为 `IMPROVED`，严格更小为 `REGRESSED`，完全相等为 `TIE`。
+4. **批次区分与换版决策**：
+   - 问单按 `batch_kind ∈ {regular, special}` 分桶统计改善/退化/空榜退化/平局。
+   - 任一计入问单出现 `REGRESSED` 或 `EMPTY_POOL_REGRESSION` 即 `GATE_BLOCKED_REGRESSION`，决策 `KEEP_INCUMBENT`，不落地待发索引、不推进世代版本号。
+   - 无退化且至少一问改善才 `GATE_OK` 并 `PROMOTE_CANDIDATE`；无退化也无改善时默认保留在用版。
+   - 没有任何带核签问单存活时判 `GATE_BLOCKED_NO_LABELED_ORDERS`，拒绝在无可比证据下换版。
+5. **回放指纹与新鲜度**：
+   - 指纹对回放批次、两版世代号、`config_hash`、版本号、K 与全部问单（含核签标注、查询参数）做 SHA-256 摘要；任一绑定字段漂移即视为陈旧。
+   - 待发索引落地（`config_hash` 旋转）后，落地前回放指纹立即失效，禁止据此换版，必须基于落地后状态重新回放，以新鲜结论生成发布回执。
+6. **发布回执**：回执必须写明实际启用的世代 ID、版本号、`config_hash`、请求的待发世代、门禁决策、回放批次与新鲜指纹；阻断换版时实际启用版本保持为在用版，并追加 `REPLAY_GATE` 哈希链审计凭证。

@@ -11,6 +11,7 @@
 - **台风滞港撤单与半开修期窗**：以墓碑表记录台风滞港与坞门检修撤单批次，严格采用 `[start, end)` 半开时间窗判定档期冲突与边界归属，支持撤单批回滚。
 - **多路召回与批不变性精排**：将规则倒排召回与工况特征匹配经 RRF 秩融合与位置纠偏后送入精排打分器；采用平移 LogSumExp/Softmax 避免极端 Logit 溢出，并保证单条打分与动态拼批打分完全一致。
 - **船坞世代切换与审计账本**：通过 SQLite WAL `BEGIN IMMEDIATE` 事务执行单调版本号乐观锁切换与世代回滚，配合 `config_hash` 级联失效下游索引、召回缓存与审计视图，并以 `os.replace` 原子写盘留存凭证链。
+- **发布前两版同单回放门禁**：用同一批修船问单在隔离的在用版/待发版回放臂上确定性重放，按 MRR/NDCG/Recall 逐问判定改善/退化。缺少核签标注的问单不计入胜负；旧版能搜到核签泊位而新版空榜强制判退化；常规召回改善与特种修船排序退化分别统计，任一退化即保留在用版。回放报告以世代号、`config_hash`、版本号与问单内容生成指纹，待发索引更新后旧回放立即失效、必须重放，发布回执写清实际启用版本与依据。
 
 ## 目录结构
 
@@ -38,7 +39,8 @@
 │   ├── dock_yield_ranker/
 │   ├── dock_gen_controller/
 │   ├── drydock_audit_store/
-│   └── dock_eval_harness/
+│   ├── dock_eval_harness/
+│   └── release_replay_gate/
 └── tests/
 ```
 
@@ -53,6 +55,14 @@ PYTHONPATH=src python3 -m drydock_bay_index.cli demo
 
 # 运行脏数据、台风撤单、乐观锁冲突与只读降级演示
 PYTHONPATH=src python3 -m drydock_bay_index.cli degraded
+
+# 同批修船问单回放在用版与待发版（仅出报告，不发布）
+PYTHONPATH=src python3 -m drydock_bay_index.cli replay --bootstrap-samples \
+  --input sample_data/release_replay_work_orders.json
+
+# 回放门禁驱动发布：门禁通过才换版并写发布回执（退化则保留在用版）
+PYTHONPATH=src python3 -m drydock_bay_index.cli release-gate --bootstrap-samples \
+  --input sample_data/release_replay_work_orders.json
 
 # 启动 HTTP JSON API 服务（默认监听 0.0.0.0:8000）
 PYTHONPATH=src python3 -m drydock_bay_index.cli serve --host 0.0.0.0 --port 8000

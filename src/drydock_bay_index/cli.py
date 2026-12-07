@@ -53,6 +53,26 @@ def _build_parser() -> argparse.ArgumentParser:
     eval_p.add_argument("--input", required=True, help="评测查询 JSON 文件路径")
     eval_p.add_argument("--k", type=int, default=3)
 
+    replay_p = sub.add_parser("replay", help="同批修船问单回放在用版与待发版（不发布，输出换版门禁报告）")
+    replay_p.add_argument("--input", required=True, help="回放问单 JSON 文件路径")
+    replay_p.add_argument("--candidate-gen-id", default="gen-candidate", help="待发版世代 ID")
+    replay_p.add_argument("--policy-overrides", default=None, help="待发版策略覆盖 JSON 文件路径")
+    replay_p.add_argument(
+        "--bootstrap-samples",
+        action="store_true",
+        help="先加载 sample_data 增量流与台风通知作为回放基线",
+    )
+
+    gate_p = sub.add_parser("release-gate", help="回放门禁驱动发布：门禁通过才换版并写发布回执")
+    gate_p.add_argument("--input", required=True, help="回放问单 JSON 文件路径")
+    gate_p.add_argument("--candidate-gen-id", default=None, help="待发版世代 ID（默认取问单文件）")
+    gate_p.add_argument("--policy-overrides", default=None, help="待发版策略覆盖 JSON 文件路径")
+    gate_p.add_argument(
+        "--bootstrap-samples",
+        action="store_true",
+        help="先加载 sample_data 增量流与台风通知作为回放基线",
+    )
+
     serve_p = sub.add_parser("serve", help="启动 HTTP JSON API 服务")
     serve_p.add_argument("--host", default="0.0.0.0")
     serve_p.add_argument("--port", type=int, default=8000)
@@ -144,6 +164,40 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
+
+        if args.command in ("replay", "release-gate"):
+            payload = json.loads(Path(args.input).read_text(encoding="utf-8"))
+            if getattr(args, "bootstrap_samples", False):
+                dispatcher.load_replay_baseline_samples()
+            overrides_path = args.policy_overrides
+            if overrides_path:
+                overrides = json.loads(Path(overrides_path).read_text(encoding="utf-8"))
+            else:
+                overrides = payload.get("candidate_policy_overrides", {})
+            candidate_policy = dict(dispatcher.policy)
+            candidate_policy.update(dict(overrides))
+            candidate_gen_id = args.candidate_gen_id or str(
+                payload.get("candidate_generation_id", "gen-candidate")
+            )
+            replay_batch_id = str(payload.get("replay_batch_id", "cli-replay"))
+            k = int(payload.get("k", dispatcher.policy.get("eval_top_k", 5)))
+            common_kwargs = dict(
+                work_orders=payload.get("work_orders", []),
+                candidate_policy=candidate_policy,
+                candidate_generation_id=candidate_gen_id,
+                replay_batch_id=replay_batch_id,
+                k=k,
+                candidate_extra_deltas=payload.get("candidate_extra_deltas", []),
+                candidate_alias_links=payload.get("candidate_alias_links", []),
+                candidate_typhoon_notices=payload.get("candidate_typhoon_notices", []),
+            )
+            if args.command == "replay":
+                result = dispatcher.run_release_replay(**common_kwargs)
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+                return 0
+            result = dispatcher.publish_with_replay_gate(**common_kwargs)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0 if result["receipt"]["ok"] else 2
 
         if args.command == "serve":
             run_http_server(host=args.host, port=args.port, dispatcher=dispatcher)

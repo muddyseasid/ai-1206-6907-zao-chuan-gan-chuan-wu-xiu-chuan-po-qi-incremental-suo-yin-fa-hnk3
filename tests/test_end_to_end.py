@@ -187,6 +187,66 @@ class TestEndToEndDrydock(unittest.TestCase):
             finally:
                 disp.close()
 
+    def test_cli_replay_subcommand_reproduces_blocking_decision(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as td:
+            db = str(Path(td) / "replay.sqlite")
+            ledger = str(Path(td) / "replay_ledger.json")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main(
+                    [
+                        "--db-path",
+                        db,
+                        "--ledger-path",
+                        ledger,
+                        "replay",
+                        "--bootstrap-samples",
+                        "--input",
+                        str(root / "sample_data" / "release_replay_work_orders.json"),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            report = json.loads(buf.getvalue())["gate_report"]
+            self.assertEqual(report["decision"], "KEEP_INCUMBENT")
+            self.assertEqual(report["gate_status"], "GATE_BLOCKED_REGRESSION")
+            self.assertEqual(report["counted_orders"], 3)
+            self.assertEqual(report["excluded_no_label_orders"], 1)
+            self.assertEqual(
+                set(report["blocking_query_ids"]),
+                {"Q-SPECIAL-ORDER", "Q-SPECIAL-EMPTY"},
+            )
+
+    def test_http_release_replay_route_returns_gate_report(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        doc = json.loads((root / "sample_data" / "release_replay_work_orders.json").read_text())
+        with tempfile.TemporaryDirectory() as td:
+            disp = DrydockDispatcher(
+                db_path=Path(td) / "rel.sqlite",
+                ledger_path=Path(td) / "rel_ledger.json",
+            )
+            disp.load_replay_baseline_samples()
+            server = DrydockAPIServer(("127.0.0.1", 0), disp)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/v1/release/replay",
+                    data=json.dumps(doc).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                report = body["gate_report"]
+                self.assertEqual(report["decision"], "KEEP_INCUMBENT")
+                self.assertEqual(report["gate_status"], "GATE_BLOCKED_REGRESSION")
+            finally:
+                server.shutdown()
+                server.server_close()
+                disp.close()
+
 
 if __name__ == "__main__":
     unittest.main()
